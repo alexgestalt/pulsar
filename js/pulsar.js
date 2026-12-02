@@ -1,8 +1,10 @@
 (() => {
   'use strict';
 
+  const VERSION = '2';
   const GOLD = '#E8C468';
   const GOLD_DIM = '#D4A53A';
+  const GOLD_HOT = '#FFE9A0';
   const TAU = Math.PI * 2;
   const SAMPLES = 480;
   const MAX_RINGS = 32;
@@ -24,6 +26,10 @@
   const f2Slider = document.getElementById('f2');
   const f1Value = document.getElementById('f1v');
   const f2Value = document.getElementById('f2v');
+
+  const px = new Float32Array(SAMPLES + 1);
+  const py = new Float32Array(SAMPLES + 1);
+  const pe = new Float32Array(SAMPLES + 1);
 
   function mulberry32(seed) {
     let a = seed >>> 0;
@@ -91,9 +97,14 @@
     const b = table[(i + 1) % n];
     const c = table[(i + 2) % n];
     const d = table[(i - 1 + n) % n];
-    // Catmull-Rom-ish cosine fallback
     const s = t * t * (3 - 2 * t);
     return a + (b - a) * s + 0.15 * (c - d) * t * (1 - t);
+  }
+
+  function morphSample(tableA, tableB, x, w) {
+    if (w <= 0) return sampleTable(tableA, x);
+    if (w >= 1) return sampleTable(tableB, x);
+    return lerp(sampleTable(tableA, x), sampleTable(tableB, x), w);
   }
 
   function makeRing(index) {
@@ -105,10 +116,12 @@
         angle: rng() * TAU,
         width: 0.035 + rng() * 0.12,
         height: 0.15 + rng() * 0.85,
-        sharp: 1.4 + rng() * 2.8
+        sharp: 1.4 + rng() * 2.8,
+        drift: (rng() - 0.5) * 0.14,
+        breathe: 0.14 + rng() * 0.32,
+        breathePh: rng() * TAU
       });
     }
-    // A few taller "mountain" clusters
     const clusters = 2 + Math.floor(rng() * 3);
     for (let c = 0; c < clusters; c++) {
       const center = rng() * TAU;
@@ -119,18 +132,43 @@
           angle: center + (rng() - 0.5) * spread,
           width: 0.03 + rng() * 0.08,
           height: 0.55 + rng() * 0.7,
-          sharp: 1.8 + rng() * 2.4
+          sharp: 1.8 + rng() * 2.4,
+          drift: (rng() - 0.5) * 0.1,
+          breathe: 0.12 + rng() * 0.28,
+          breathePh: rng() * TAU
         });
       }
     }
+
+    const pulseCount = rng() < 0.12 ? 3 : rng() < 0.45 ? 2 : 1;
+    const pulses = [];
+    for (let i = 0; i < pulseCount; i++) {
+      const dir = rng() < 0.5 ? 1 : -1;
+      pulses.push({
+        phase: rng() * TAU,
+        speed: dir * (0.55 + rng() * 1.05),
+        width: 0.28 + rng() * 0.42,
+        amp: 0.7 + rng() * 0.7,
+        sharp: 1.15 + rng() * 0.9
+      });
+    }
+
     const dir = index % 2 === 0 ? 1 : -1;
     const speed = dir * (0.11 + 0.028 * (index % 7) + 0.018 * rng());
     return {
       index,
       peaks,
+      pulses,
       noise0: makeNoiseTable(rng, 96),
+      noise0b: makeNoiseTable(rng, 96),
       noise1: makeNoiseTable(rng, 192),
+      noise1b: makeNoiseTable(rng, 192),
       noise2: makeNoiseTable(rng, 384),
+      noise2b: makeNoiseTable(rng, 384),
+      morphA: 0.18 + rng() * 0.22,
+      morphB: 0.09 + rng() * 0.14,
+      morphPhA: rng() * TAU,
+      morphPhB: rng() * TAU,
       tremblePhase: rng() * TAU,
       trembleRate: 7 + rng() * 11,
       speed,
@@ -177,23 +215,45 @@
     state.stars = stars;
   }
 
-  function profile(ring, theta, t2, sharpness, noiseAmt) {
+  function morphWeight(ring, t) {
+    const w =
+      0.5 +
+      0.35 * Math.sin(t * ring.morphA + ring.morphPhA) +
+      0.15 * Math.sin(t * ring.morphB + ring.morphPhB);
+    return clamp(w, 0, 1);
+  }
+
+  function profile(ring, theta, t, t2, sharpness, noiseAmt, morphW) {
     const turns = theta / TAU;
-    let h = 0.1 + 0.08 * sampleTable(ring.noise0, turns * 96);
-    h += 0.12 * sampleTable(ring.noise1, turns * 192);
-    h += noiseAmt * 0.22 * sampleTable(ring.noise2, turns * 384);
+    let h = 0.1 + 0.08 * morphSample(ring.noise0, ring.noise0b, turns * 96, morphW);
+    h += 0.12 * morphSample(ring.noise1, ring.noise1b, turns * 192, morphW);
+    h += noiseAmt * 0.22 * morphSample(ring.noise2, ring.noise2b, turns * 384, morphW);
 
     const peaks = ring.peaks;
     for (let i = 0; i < peaks.length; i++) {
       const p = peaks[i];
-      const d = Math.abs(angleDiff(theta, p.angle));
+      const ang = p.angle + t * p.drift;
+      const ht = p.height * (0.72 + 0.28 * (0.5 + 0.5 * Math.sin(t * p.breathe + p.breathePh)));
+      const d = Math.abs(angleDiff(theta, ang));
       const x = d / p.width;
       if (x < 3) {
-        const spike = Math.exp(-Math.pow(x, p.sharp * sharpness));
-        h += p.height * spike;
+        h += ht * Math.exp(-Math.pow(x, p.sharp * sharpness));
       }
     }
     return Math.max(0, h);
+  }
+
+  function pulseEnergy(ring, local, t, pulseScale) {
+    let e = 0;
+    const pulses = ring.pulses;
+    for (let i = 0; i < pulses.length; i++) {
+      const p = pulses[i];
+      const pos = p.phase + p.speed * t * pulseScale;
+      const d = Math.abs(angleDiff(local, pos));
+      const x = d / p.width;
+      if (x < 3) e += p.amp * Math.exp(-x * x * p.sharp);
+    }
+    return e;
   }
 
   function ringMetrics(cssW, cssH, t1, nFloat) {
@@ -216,6 +276,34 @@
     return Math.sqrt(sum / buf.length);
   }
 
+  function strokePulseArc(ring, pulse, t, pulseScale, opacity, lineW) {
+    const pos = wrapAngle(pulse.phase + pulse.speed * t * pulseScale);
+    const half = pulse.width * 3;
+    const startJ = Math.floor((wrapAngle(pos - half) / TAU) * SAMPLES) % SAMPLES;
+    const count = Math.max(10, Math.ceil(((half * 2) / TAU) * SAMPLES) + 2);
+    ctx.beginPath();
+    for (let n = 0; n <= count; n++) {
+      const j = (startJ + n) % SAMPLES;
+      if (n === 0) ctx.moveTo(px[j], py[j]);
+      else ctx.lineTo(px[j], py[j]);
+    }
+    const glow = 0.22 * opacity;
+    ctx.strokeStyle = `rgba(255,236,176,${glow})`;
+    ctx.lineWidth = lineW * 2.4;
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+
+    ctx.beginPath();
+    for (let n = 0; n <= count; n++) {
+      const j = (startJ + n) % SAMPLES;
+      if (n === 0) ctx.moveTo(px[j], py[j]);
+      else ctx.lineTo(px[j], py[j]);
+    }
+    ctx.strokeStyle = `rgba(255,233,160,${Math.min(1, 0.95 * opacity)})`;
+    ctx.lineWidth = lineW * 1.45;
+    ctx.stroke();
+  }
+
   function draw(dt) {
     const cssW = state.cssW;
     const cssH = state.cssH;
@@ -236,6 +324,7 @@
     const softness = 1 - t1;
     const lineW = lerp(1.35, 0.85, t1);
     const goldAlpha = lerp(0.72, 1, t1);
+    const pulseScale = lerp(0.75, 1.4, t1);
 
     const level = state.playing ? audioLevel() : 0;
     state.audioLevel = level;
@@ -272,14 +361,17 @@
       ring.phase = wrapAngle(ring.phase + ring.speed * dt);
 
       const localTremble = trembleAmp * (0.7 + 0.3 * ((k % 5) / 4));
+      const morphW = morphWeight(ring, t);
       ctx.beginPath();
       for (let i = 0; i <= SAMPLES; i++) {
         const j = i % SAMPLES;
         const local = (j / SAMPLES) * TAU;
         const theta = local + ring.phase;
-        let h = profile(ring, local, t2, sharpness, noiseAmt);
-        // Soften extreme valleys a little so lines stay continuous
+        let h = profile(ring, local, t, t2, sharpness, noiseAmt, morphW);
         h = Math.pow(Math.max(0, h), lerp(0.85, 1.05, t2));
+        const e = pulseEnergy(ring, local, t, pulseScale);
+        pe[j] = e;
+        h = h * (1 + e * 1.2) + e * 0.22;
         const wobble =
           Math.sin(t * ring.trembleRate + ring.tremblePhase + local * 9) *
             localTremble +
@@ -287,6 +379,8 @@
         const r = radius + h * heightScale + wobble;
         const x = cx + r * Math.cos(theta);
         const y = cy + r * Math.sin(theta);
+        px[j] = x;
+        py[j] = y;
         if (i === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       }
@@ -307,6 +401,11 @@
         ctx.strokeStyle = `rgba(232,196,104,${opacity * 0.55})`;
         ctx.lineWidth = Math.max(0.7, lineW * 0.7);
         ctx.stroke();
+      }
+
+      const pulses = ring.pulses;
+      for (let p = 0; p < pulses.length; p++) {
+        strokePulseArc(ring, pulses[p], t, pulseScale, opacity, lineW + softness * 0.45);
       }
     }
   }
@@ -460,6 +559,7 @@
   if (uiParam === '0' || uiParam === 'false') setUI(false);
 
   window.__pulsar = {
+    version: VERSION,
     setUI,
     setFreqs(f1, f2) {
       applyFreqs(f1, f2, true);
@@ -473,6 +573,7 @@
     },
     getState() {
       return {
+        version: VERSION,
         f1: state.f1,
         f2: state.f2,
         time: state.time,

@@ -46,6 +46,20 @@ canvas#viz {
   gap: 14px;
 }
 
+.ui-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.ver {
+  font-size: 11px;
+  letter-spacing: 0.16em;
+  color: var(--gold-dim);
+  opacity: 0.38;
+  padding: 0 2px;
+}
+
 #play {
   align-self: flex-start;
   display: inline-flex;
